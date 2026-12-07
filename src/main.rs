@@ -3,16 +3,15 @@ use comfy_table::{
     modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL, Cell, CellAlignment, Row, Table,
 };
 use crates_io_api::ReverseDependencies;
-use crates_io_api::{AsyncClient, Crate, CratesQueryBuilder, Sort};
+use crates_io_api::{AsyncClient, Crate, CrateDownloads, CratesQueryBuilder, Sort};
 use dotago::Dotago;
 use futures::{stream, StreamExt};
 use getopts::Matches;
 use getopts::Options;
 use indicatif::ProgressBar;
 use indicatif::ProgressStyle;
-use itertools::Itertools;
 use rasciigraph::{plot, Config};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::sync::Arc;
 use std::time::Duration;
@@ -139,18 +138,7 @@ async fn handle_user_option(matches: &Matches) {
     } else {
         1
     };
-    let mut days = Vec::new();
-    for i in 0..last_n_day {
-        days.push(
-            i.days()
-                .ago()
-                .as_date()
-                .expect("undefined date")
-                .naive_utc()
-                .date(),
-        )
-    }
-    days.reverse();
+    let days = last_days(last_n_day);
 
     let pb = ProgressBar::new_spinner();
     pb.set_style(
@@ -221,11 +209,10 @@ async fn handle_crate_option(matches: &Matches) {
         .expect("can not get detailed information about crate from api");
     match crate_downloads {
         Ok(downloads) => {
-            let mut version_downloads = Vec::new();
-            for (key, group) in &downloads.version_downloads.iter().group_by(|&vd| vd.date) {
-                let all_version_downloads = group.fold(0, |init, gvd| init + gvd.downloads);
-                version_downloads.push((key, all_version_downloads as f64));
-            }
+            let version_downloads = daily_totals(&downloads)
+                .into_iter()
+                .map(|(date, count)| (date, count as f64))
+                .collect::<Vec<_>>();
             let dc = version_downloads.iter().map(|vd| vd.1).collect::<Vec<_>>();
 
             let mut output_type: Option<String> = None;
@@ -367,19 +354,49 @@ async fn get_crate_downloads_multi(
     dates: &Vec<NaiveDate>,
 ) -> HashMap<NaiveDate, u64> {
     let crate_downloads = client.crate_downloads(crate_name).await;
-    let mut result = HashMap::<NaiveDate, u64>::new();
-    dates.iter().for_each(|d| {
-        let dcount = match &crate_downloads {
-            Ok(downloads) => downloads
-                .version_downloads
-                .iter()
-                .filter(|vd| vd.date == *d)
-                .fold(0, |init, crate_download| init + crate_download.downloads),
-            _ => 0,
-        };
-        result.insert(d.clone(), dcount);
-    });
-    return result;
+    let totals = crate_downloads
+        .map(|downloads| daily_totals(&downloads))
+        .unwrap_or_default();
+    dates
+        .iter()
+        .map(|d| (*d, totals.get(d).copied().unwrap_or(0)))
+        .collect()
+}
+
+/// The `n` days ending today (UTC), oldest first.
+fn last_days(n: u32) -> Vec<NaiveDate> {
+    (0..n)
+        .rev()
+        .map(|i| {
+            // dotago counts in milliseconds, which overflows i32 after 24 days
+            i64::from(i)
+                .days()
+                .ago()
+                .as_date()
+                .expect("undefined date")
+                .date_naive()
+        })
+        .collect()
+}
+
+/// Downloads per day across all versions. crates.io lists only the most
+/// downloaded versions one by one and sums the rest in `meta.extra_downloads`.
+fn daily_totals(downloads: &CrateDownloads) -> BTreeMap<NaiveDate, u64> {
+    let listed = downloads
+        .version_downloads
+        .iter()
+        .map(|d| (d.date, d.downloads));
+    let extra = downloads
+        .meta
+        .extra_downloads
+        .iter()
+        .map(|d| (d.date, d.downloads));
+
+    let mut totals = BTreeMap::new();
+    for (date, count) in listed.chain(extra) {
+        *totals.entry(date).or_insert(0) += count;
+    }
+    totals
 }
 
 async fn print_crate_dependents(dependents: &ReverseDependencies) {
@@ -400,4 +417,44 @@ async fn print_crate_dependents(dependents: &ReverseDependencies) {
 
     let mut stdout = io::stdout();
     let _ = stdout.write_all(table.to_string().as_bytes()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crates_io_api::{CrateDownloadsMeta, ExtraDownloads, VersionDownloads};
+
+    fn date(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
+    }
+
+    #[test]
+    fn last_days_stays_consecutive_past_i32_milliseconds() {
+        let days = last_days(90);
+
+        assert_eq!(days.len(), 90);
+        assert!(days.windows(2).all(|w| w[0].succ_opt() == Some(w[1])));
+    }
+
+    #[test]
+    fn daily_totals_includes_extra_downloads() {
+        let version = |day, downloads, version| VersionDownloads {
+            date: date(day),
+            downloads,
+            version,
+        };
+        let downloads = CrateDownloads {
+            version_downloads: vec![version(2, 5, 1), version(1, 1, 1), version(2, 7, 2)],
+            meta: CrateDownloadsMeta {
+                extra_downloads: vec![ExtraDownloads {
+                    date: date(2),
+                    downloads: 100,
+                }],
+            },
+        };
+
+        let totals = daily_totals(&downloads).into_iter().collect::<Vec<_>>();
+
+        assert_eq!(totals, vec![(date(1), 1), (date(2), 112)]);
+    }
 }
